@@ -208,6 +208,8 @@ sparse_disp (:numref:`sparse_disp`):
     no speed loss.
   * The ``scipy`` and ``gdal`` Python modules that ``sparse_disp`` needs are now
     shipped with ASP, so this program works out of the box.
+  * Added subpixel modes 3, 20, 21, and 22, including affine Lucas-Kanade, and
+    the option ``--left-right-tol`` (:numref:`sparse_disp_subpixel`).
   * Fixed a bug that placed each match about 12 pixels from its template center.
 
 corr_eval (:numref:`corr_eval`):

@@ -504,6 +504,171 @@ def parabola_subpixel(result, ij):
     d_c = max(-1.0, min(1.0, d_c))
     return d_r, d_c, k_r, k_c
 
+def gaussian_subpixel(result, ij):
+
+    # Fit a 1D Gaussian along each axis to the three correlation values centered
+    # on the peak, which is a parabola fit to their logarithm. A correlation peak
+    # is closer to a Gaussian than to a parabola, so this has less pull toward
+    # whole pixels. Falls back to the parabola when a value is not positive.
+    d_r, d_c, k_r, k_c = parabola_subpixel(result, ij)
+    r, c   = int(ij[0]), int(ij[1])
+    nr, nc = result.shape
+    if 0 < r < nr-1:
+        a, b, d = result[r-1, c], result[r, c], result[r+1, c]
+        if min(a, b, d) > 0.0:
+            la, lb, ld = np.log(a), np.log(b), np.log(d)
+            denom = la - 2.0*lb + ld
+            if denom < 0.0:
+                d_r = max(-1.0, min(1.0, 0.5*(la - ld)/denom))
+    if 0 < c < nc-1:
+        a, b, d = result[r, c-1], result[r, c], result[r, c+1]
+        if min(a, b, d) > 0.0:
+            la, lb, ld = np.log(a), np.log(b), np.log(d)
+            denom = la - 2.0*lb + ld
+            if denom < 0.0:
+                d_c = max(-1.0, min(1.0, 0.5*(la - ld)/denom))
+    return d_r, d_c, k_r, k_c
+
+def lucas_kanade_refine(T_filt, S_filt, KW, template_size, off_x, off_y, dx, dy,
+                        max_iter=10, affine=False):
+
+    # Refine the offset (dx, dy) of the template T_filt[KW:KW+t, KW:KW+t] in S_filt
+    # by Gauss-Newton on the sum of squared differences of the normalized chips
+    # (Lucas and Kanade 1981), with bicubic spline sampling of the search image.
+    # With affine=True the template may also stretch, shear, and rotate, and the
+    # offset is that of the template center. A template pixel at index (i, j) of
+    # T_filt is at index (i + off_y + dy, j + off_x + dx) of S_filt. Returns the
+    # refined offset and True on success. On failure (leaving the image, no
+    # convergence, or a move of more than a pixel) returns the input and False.
+    t = template_size
+    T = T_filt[KW:KW+t, KW:KW+t]
+    T = (T - T.mean())
+    sd = T.std()
+    if sd <= 0.0:
+        return dx, dy, False
+    T = T / sd
+    # Sample one pixel beyond the template, so every template pixel gets a
+    # central-difference gradient
+    ii, jj = np.mgrid[KW-1:KW+t+1, KW-1:KW+t+1].astype(np.float64)
+    # Coordinates relative to the template center, for the affine terms
+    c = KW + (t - 1) / 2.0
+    v = ii - c
+    u = jj - c
+    coef = sf.spline_filter(S_filt, order=3)
+    dx_in, dy_in = dx, dy
+    # Linear part of the affine map, as [[a, b], [e, f]], identity at the start
+    a, b, e, f = 1.0, 0.0, 0.0, 1.0
+    for it in range(max_iter):
+        rows = c + off_y + dy + e * u + f * v
+        cols = c + off_x + dx + a * u + b * v
+        if (rows.min() < 2 or cols.min() < 2 or rows.max() > S_filt.shape[0] - 3 or
+            cols.max() > S_filt.shape[1] - 3):
+            return dx_in, dy_in, False
+        Sw = sf.map_coordinates(coef, [rows, cols], order=3, prefilter=False)
+        gy, gx = np.gradient(Sw)
+        Sw = Sw[1:-1, 1:-1]
+        gx = gx[1:-1, 1:-1]
+        gy = gy[1:-1, 1:-1]
+        if affine:
+            # These are gradients along the template axes. By the chain rule, those
+            # along the search image axes are the inverse transpose of the linear part
+            # applied to them.
+            det = a * f - b * e
+            if abs(det) < 1e-6:
+                return dx_in, dy_in, False
+            gx, gy = (f * gx - e * gy) / det, (-b * gx + a * gy) / det
+        Sw = Sw - Sw.mean()
+        s = Sw.std()
+        if s <= 0.0:
+            return dx_in, dy_in, False
+        Sw = Sw / s
+        gx = gx / s
+        gy = gy / s
+        r = (T - Sw).ravel()
+        if affine:
+            uc = u[1:-1, 1:-1]
+            vc = v[1:-1, 1:-1]
+            J = np.stack([gx.ravel(), gy.ravel(), (uc * gx).ravel(), (vc * gx).ravel(),
+                          (uc * gy).ravel(), (vc * gy).ravel()], axis=1)
+        else:
+            J = np.stack([gx.ravel(), gy.ravel()], axis=1)
+        A = J.T @ J
+        if affine:
+            if np.linalg.cond(A) > 1e10:
+                return dx_in, dy_in, False
+        elif np.linalg.det(A) <= 1e-12 * max(np.trace(A)**2, 1e-30):
+            return dx_in, dy_in, False
+        step = np.linalg.solve(A, J.T @ r)
+        dx += step[0]
+        dy += step[1]
+        if affine:
+            a += step[2]
+            b += step[3]
+            e += step[4]
+            f += step[5]
+        if abs(dx - dx_in) > 1.0 or abs(dy - dy_in) > 1.0:
+            return dx_in, dy_in, False
+        if np.hypot(step[0], step[1]) < 1e-4:
+            return dx, dy, True
+    return dx, dy, True
+
+def affine_refine(T_filt, S_filt, KW, template_size, off_x, off_y, dx, dy,
+                  max_iter=10):
+
+    # The affine subpixel refinement of stereo --subpixel-mode 3 (VW
+    # subpixel_optimized_affine_2d), on one template. Gauss-Newton for the 6
+    # affine parameters with the template gradients, Gaussian spatial weights of
+    # sigma = template_size / 5, bilinear sampling, and the same stopping and
+    # rejection rules. Index conventions as in lucas_kanade_refine(). Returns the
+    # refined offset and True, or the input offset and False if rejected.
+    t = template_size
+    c = t // 2
+    T = T_filt[KW:KW+t, KW:KW+t].astype(np.float64)
+    gy, gx = np.gradient(T_filt.astype(np.float64))
+    Ix = gx[KW:KW+t, KW:KW+t].ravel()
+    Iy = gy[KW:KW+t, KW:KW+t].ravel()
+    # The stereo code works on images normalized as a whole
+    S = S_filt.astype(np.float64)
+    s_mean, s_std = S.mean(), S.std()
+    t_mean, t_std = T.mean(), T.std()
+    if s_std <= 0.0 or t_std <= 0.0:
+        return dx, dy, False
+    S = (S - s_mean) / s_std
+    T = ((T - t_mean) / t_std).ravel()
+    Ix = Ix / t_std
+    Iy = Iy / t_std
+    jj, ii = np.mgrid[0:t, 0:t].astype(np.float64)
+    ii = (ii - c).ravel()
+    jj = (jj - c).ravel()
+    w = np.exp(-(ii*ii + jj*jj) / (2.0 * (t / 5.0)**2))
+    w = w / w.sum()
+    J = np.stack([ii*Ix, jj*Ix, Ix, ii*Iy, jj*Iy, Iy], axis=1)
+    H = J.T @ (J * w[:, None])
+    base_r = KW + c + off_y + dy
+    base_c = KW + c + off_x + dx
+    d = np.array([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+    q = t // 4
+    max_trans = t / 2
+    for it in range(max_iter):
+        if np.hypot(d[2], d[5]) > max_trans:
+            break
+        cols = base_c + d[0]*ii + d[1]*jj + d[2]
+        rows = base_r + d[3]*ii + d[4]*jj + d[5]
+        R = sf.map_coordinates(S, [rows, cols], order=1, mode='constant', cval=0.0)
+        e = R - T
+        g = -J.T @ (w * e)
+        try:
+            step = np.linalg.solve(H, g)
+        except np.linalg.LinAlgError:
+            return dx, dy, False
+        d += step
+        ws = step * np.array([q, q, 1.0, q, q, 1.0])
+        if np.linalg.norm(ws) < 0.05:
+            break
+    if np.hypot(d[2], d[5]) > max_trans or not np.all(np.isfinite(d)):
+        return dx, dy, False
+    return dx + d[2], dy + d[5], True
+
 def background_box(result, ij, radius=3):
     # Return a boolean mask of the correlation surface with a (2*radius+1) box
     # around the peak ij set to False, so the rest is the "background" (the peak's
@@ -684,9 +849,11 @@ def write_match_geopackage(gpkg_file, mx, my, sx, sy, t_gt, s_gt,
 
 def run_one_block(template_size, KW, min_template_sigma, Xc, Yc,
                   search_range_x, search_range_y, dx0, dy0, T_img, S_img, noData,
-                  subpixel_mode=0, metric="cramer_rao"):
+                  subpixel_mode=0, metric="cramer_rao", off_x=0, off_y=0):
 
-    # Do template matching for a single block in the left image.
+    # Do template matching for a single block in the left image. The values
+    # off_x, off_y are the position of T_img[0, 0] minus that of S_img[0, 0], in
+    # full-image pixels, used by the Lucas-Kanade refinement.
     # LOG filter the images
     T_filt = log_filter(T_img, noData)
     S_filt = log_filter(S_img, noData)
@@ -742,7 +909,10 @@ def run_one_block(template_size, KW, min_template_sigma, Xc, Yc,
         # where the full correlation surface `result` is available (snr and
         # peak_ratio need the whole surface, not just the peak). Computing all
         # metrics here keeps the output stage metric-agnostic.
-        sub_r, sub_c, k_r, k_c = parabola_subpixel(result, ij)
+        if subpixel_mode == 20:
+            sub_r, sub_c, k_r, k_c = gaussian_subpixel(result, ij)
+        else:
+            sub_r, sub_c, k_r, k_c = parabola_subpixel(result, ij)
         C = result[ij]
         if metric == "peak_ratio":
             metric_val = peak_ratio_metric(result, ij)
@@ -767,7 +937,23 @@ def run_one_block(template_size, KW, min_template_sigma, Xc, Yc,
             else: # parabola_curvature
                 metric_val = sigma_loc
 
-    return (result[ij], Xc, Yc, std_T, ijC[1]+sub_c+dx0, ijC[0]+sub_r+dy0, metric_val)
+    dx = ijC[1] + sub_c + dx0
+    dy = ijC[0] + sub_r + dy0
+    if subpixel_mode in [21, 22]:
+        # Lucas-Kanade, translation only (21) or affine (22), starting from the
+        # parabola. On failure keep the parabola.
+        dx, dy, ok = lucas_kanade_refine(T_filt, S_filt, KW, template_size,
+                                         off_x, off_y, dx, dy,
+                                         affine=(subpixel_mode == 22))
+    if subpixel_mode == 3:
+        # Affine refinement as in stereo, starting from the integer peak. A
+        # rejected match gets C = -5, so it is dropped.
+        dx, dy, ok = affine_refine(T_filt, S_filt, KW, template_size, off_x, off_y,
+                                   ijC[1] + dx0, ijC[0] + dy0)
+        if not ok:
+            return (-5.0, Xc, Yc, std_T, dx, dy, metric_val)
+
+    return (result[ij], Xc, Yc, std_T, dx, dy, metric_val)
 
 def run_blocks(param):
 
@@ -775,17 +961,23 @@ def run_blocks(param):
     # distributed across multiple processors.
 
     (Tfile, Sfile, processes, xgi, ygi, these_ind, template_size, search_range_xy_i,
-     dxy0_i, XYc_i, min_template_sigma, user_nodata, subpixel_mode, metric) = param
+     dxy0_i, XYc_i, min_template_sigma, user_nodata, subpixel_mode, metric,
+     lr_tol) = param
     matcher = fft_matcher(Tfile, Sfile, processes, user_nodata)
 
     KW=matcher.KW
+    # The left-right check searches the template image too, so read more of it
+    lr_pad = 0
+    if lr_tol > 0:
+        lr_pad = int(np.max(search_range_xy_i)/2 + 2*KW + 2)
 
     s_x_bounds=np.c_[XYc_i[:,0]+dxy0_i[:,0]-search_range_xy_i[:,0]-KW-1000,
                      XYc_i[:,0]+dxy0_i[:,0]+search_range_xy_i[:,0]+KW+1000]
     s_y_bounds=np.c_[XYc_i[:,1]+dxy0_i[:,1]-search_range_xy_i[:,1]-KW-1000,
                      XYc_i[:,1]+dxy0_i[:,1]+search_range_xy_i[:,1]+KW+1000]
-    matcher.T_sub.setBounds(xgi-template_size, ygi-template_size, matcher.blocksize+2*template_size,
-                            matcher.blocksize+2*template_size, update=1)
+    matcher.T_sub.setBounds(xgi-template_size-lr_pad, ygi-template_size-lr_pad,
+                            matcher.blocksize+2*template_size+2*lr_pad,
+                            matcher.blocksize+2*template_size+2*lr_pad, update=1)
     matcher.S_sub.setBounds(s_x_bounds[:,0].min(),
                             s_y_bounds[:,0].min(),
                             s_x_bounds[:,1].max()-s_x_bounds[:,0].min(),
@@ -798,6 +990,9 @@ def run_blocks(param):
     count=-1
     T_buffer=im_subset(0, 0, 0, 0, matcher.T_sub, user_nodata, pad_val=matcher.T_sub.noData)
     S_buffer=im_subset(0, 0, 0, 0, matcher.S_sub, user_nodata, pad_val=matcher.S_sub.noData)
+    if lr_tol > 0:
+        RT_buffer=im_subset(0, 0, 0, 0, matcher.S_sub, user_nodata, pad_val=matcher.S_sub.noData)
+        RS_buffer=im_subset(0, 0, 0, 0, matcher.T_sub, user_nodata, pad_val=matcher.T_sub.noData)
 
     for Xc, Yc, search_range_x, search_range_y, dx0, dy0 in \
           zip(XYc_i[:,0], XYc_i[:,1], search_range_xy_i[:,0], search_range_xy_i[:,1], dxy0_i[:,0],dxy0_i[:,1]):
@@ -832,7 +1027,34 @@ def run_blocks(param):
             continue
         out = run_one_block(template_size, KW, min_template_sigma, Xc, Yc, int(search_range_x),
                             int(search_range_y), dx0, dy0, T_img, S_img, T_buffer.noData,
-                            subpixel_mode, metric)
+                            subpixel_mode, metric, t_xr[0]-s_xr[0], t_yr[0]-s_yr[0])
+
+        if lr_tol > 0 and out[0] > 0:
+            # Left-right check. Match the right image content at the found offset
+            # back into the left image over the same search range, and keep the
+            # match only if the two offsets agree within lr_tol pixels.
+            rdx = np.round(out[4])
+            rdy = np.round(out[5])
+            RT_buffer.setBounds(t_xr[0]+rdx, t_yr[0]+rdy, template_size+2.*KW,
+                                template_size+2.*KW, update=1)
+            RT_img = RT_buffer.z[0,:,:]
+            r_xr0 = Xc-(search_range_x/2-1)-KW
+            r_yr0 = Yc-(search_range_y/2-1)-KW
+            RS_buffer.setBounds(r_xr0, r_yr0, search_range_x+2.*KW,
+                                search_range_y+2.*KW, update=1)
+            RS_img = RS_buffer.z[0,:,:]
+            ok = (np.mean(RT_img <= RT_buffer.noData) <= .1 and
+                  np.mean(RS_img <= RS_buffer.noData) <= .25)
+            if ok:
+                rev_mode = min(subpixel_mode, 1)
+                rev = run_one_block(template_size, KW, None, Xc+rdx, Yc+rdy,
+                                    int(search_range_x), int(search_range_y), -rdx, -rdy,
+                                    RT_img, RS_img, RT_buffer.noData, rev_mode, metric)
+                ok = (rev[0] > 0 and
+                      np.hypot(rev[4] + out[4], rev[5] + out[5]) <= lr_tol)
+            if not ok:
+                # Flag as a failed left-right check, so the caller drops it
+                out = (-4.0,) + tuple(out[1:])
 
         indices.append(these_ind[count])
         c.append(out[0])
@@ -876,6 +1098,7 @@ class fft_matcher(object):
         self.processes = processes
         self.subpixel_mode = 0 # off by default; main sets it from the option
         self.metric = "cramer_rao" # main sets it from the --metric option
+        self.lr_tol = -1.0 # main sets it from --left-right-tol, off if not positive
         self.T_ds   = gdal.Open(Tfile, gdalconst.GA_ReadOnly)
         self.T_band = self.T_ds.GetRasterBand(1)
         self.S_ds   = gdal.Open(Sfile, gdalconst.GA_ReadOnly)
@@ -942,7 +1165,7 @@ class fft_matcher(object):
             these_ind = np.array(np.nonzero(these)).ravel()
             param = (self.Tfile, self.Sfile, self.processes, xgi.copy(), ygi.copy(), these_ind.copy(),
                      template_size, search_range_xy.copy(), dxy0.copy(), XYc.copy(), min_template_sigma,
-                     self.user_nodata, self.subpixel_mode, self.metric)
+                     self.user_nodata, self.subpixel_mode, self.metric, self.lr_tol)
             TaskParams.append(param)
 
         if self.processes > 1: # Run using multiple processes
@@ -1262,9 +1485,11 @@ def main():
     parser.add_option("-P", "--processes",      dest="processes",     default=cpu_count(), type="int",
                       help="The number of processes to use (%default)")
     parser.add_option("--subpixel-mode",        dest="subpixel_mode", default=0, type="int",
-                      help="Sub-pixel refinement of the correlation peak. 0 = none, the peak stays at the integer argmax (default, as used for the low-resolution seed). 1 = fit a parabola to the peak and use its vertex, giving sub-pixel matches (%default)")
+                      help="Sub-pixel refinement of the correlation peak. 0 = none, the peak stays at the integer location (as used for the low-resolution seed). 1 = parabola. 3 = affine adaptive window, as in stereo. 20 = Gaussian. 21 = parabola, then Lucas-Kanade. 22 = as 21, with an affine template. See the manual (%default)")
+    parser.add_option("--left-right-tol",       dest="lr_tol", default=-1.0, type="float",
+                      help="If positive, match each found location in the second image back to the first, and keep the match only if the two offsets agree within this many pixels. See the manual (%default)")
     parser.add_option("--metric",               dest="metric", default="cramer_rao", type="string",
-                      help="The per-match quality metric written with --subpixel-mode 1. parabola_curvature: localization sigma = 1/sqrt(peak sharpness) (small = good). cramer_rao: sigma = sqrt((1-C)/peak sharpness), also giving less weight to low-correlation matches (small = good). peak_ratio: highest competing peak over the main peak, a uniqueness / Lowe-ratio test (small = good). snr: (peak - mean background) / background std, a correlation signal-to-noise ratio in the spirit of COSI-Corr (large = good). See the manual (%default)")
+                      help="The per-match quality metric written with --subpixel-mode 1 or more. parabola_curvature: localization sigma = 1/sqrt(peak sharpness) (small = good). cramer_rao: sigma = sqrt((1-C)/peak sharpness), also giving less weight to low-correlation matches (small = good). peak_ratio: highest competing peak over the main peak, a uniqueness / Lowe-ratio test (small = good). snr: (peak - mean background) / background std, a correlation signal-to-noise ratio in the spirit of COSI-Corr (large = good). See the manual (%default)")
     parser.add_option("--save-match-file",      dest="save_match_file", action="store_true", default=False,
                       help="In addition to the disparity, write the matches to an ASP .match file, in full-resolution left and right pixel coordinates. The name is formed automatically from the output prefix and the input image names. Intended for standalone use to produce sparse sub-pixel matches (see --subpixel-mode and --coarse/--fine)")
     parser.add_option("--matches-as-txt",       dest="matches_as_txt", action="store_true", default=False,
@@ -1291,6 +1516,10 @@ def main():
         asp_system_utils.raise_error('Invalid value for --metric: %s. Expecting '
                                      'parabola_curvature, cramer_rao, peak_ratio, or snr.'
                                      % options.metric, code=2)
+
+    if options.subpixel_mode not in [0, 1, 3, 20, 21, 22]:
+        asp_system_utils.raise_error('Invalid value for --subpixel-mode: %d. Expecting '
+                                     '0, 1, 3, 20, 21, or 22.' % options.subpixel_mode, code=2)
 
     if options.mask_file is not None:
         mask_file=gdal.Open(options.mask_file)
@@ -1374,6 +1603,7 @@ def main():
     matcher = fft_matcher(template_file, search_file, options.processes, options.user_nodata)
     matcher.subpixel_mode = options.subpixel_mode
     matcher.metric        = options.metric
+    matcher.lr_tol        = options.lr_tol
 
     # Define the initial search points
     # ??

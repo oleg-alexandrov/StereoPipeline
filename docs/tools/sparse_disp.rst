@@ -74,8 +74,8 @@ the input images should be in reasonable alignment, or mapprojected with the
 same grid size and projection.
 
 The option ``--subpixel-mode 1`` fits a parabola around the correlation peak, so
-each offset is computed to sub-pixel accuracy. This is not the best subpixel
-method but is rather fast (:numref:`subpixel_options`). The default,
+each offset is computed to sub-pixel accuracy. This is fast but not the most
+accurate method (:numref:`sparse_disp_subpixel`). The default,
 ``--subpixel-mode 0``, leaves the offset at the integer peak, which is the
 behavior used for the seed disparity.
 
@@ -97,6 +97,49 @@ input pixel size, with disparities in those coarse pixels. With
 ``--subpixel-mode 1`` they are written as float, so the sub-pixel fractions are
 kept. Otherwise they are integers. For accurate sub-pixel offsets at
 full resolution use the match file or GeoPackage outputs below.
+
+.. _sparse_disp_subpixel:
+
+Sub-pixel modes
+^^^^^^^^^^^^^^^
+
+The integer correlation peak is refined with ``--subpixel-mode``. Modes 0, 1,
+and 3 have the same meaning as in stereo (:numref:`subpixel_options`). Modes 20
+and up exist only in this tool.
+
+- 0: The integer peak.
+- 1: A parabola through the peak and its neighbors, on each axis.
+- 3: The affine adaptive window of stereo subpixel mode 3, starting from the
+  integer peak.
+- 20: A Gaussian through the peak and its neighbors (a parabola fit to the
+  logarithm of the correlation).
+- 21: The parabola, then a Lucas-Kanade refinement of the shift, on the filtered
+  images, with bicubic interpolation and normalized brightness.
+- 22: As 21, but the template may also stretch, shear, and rotate (an affine
+  map).
+
+The parabola is biased toward whole pixels (pixel locking). In tests on 2048 x
+2048 pixel images with known sub-pixel shifts, its bias was up to 0.02 pixels
+and its spread up to 0.04 pixels, for an image matched to a shifted copy of
+itself. Mode 21 reduced these to about 0.001 pixels. Between an optical image
+and lidar intensity, mode 21 roughly halved the spread of the parabola.
+
+When the template is also slightly rotated or stretched, as with terrain relief or
+a different view, the shift-only modes 1, 20, and 21 lose accuracy. With a 2
+degree rotation and a 2% scale, their spread was about 0.2 pixels, while mode 22
+stayed below 0.001 pixels (same image) and 0.04 pixels (optical vs lidar).
+Mode 3 is in between, and is noisier than the other modes between different
+sensors.
+
+Mode 22 is recommended for accurate matches. It takes about twice as long as the
+parabola, and only a little longer than mode 21.
+
+The option ``--left-right-tol`` removes false matches. Each found location in
+the second image is matched back to the first, over the same search range, and the
+match is kept only if the two offsets agree within this many pixels. A value of 1
+removed about 2% of the matches between optical and lidar images. That halved the
+share of errors above 1 pixel, and reduced the 99th percentile error from 5.6 to
+1.1 pixels. The check adds 35% to 85% to the run time.
 
 .. _sparse_disp_match:
 
@@ -297,11 +340,18 @@ Command-line options
 
 --subpixel-mode <integer (default: 0)>
     Sub-pixel refinement of the correlation peak. 0 = none, the peak stays at the
-    integer location (as used for the low-resolution seed). 1 = fit a parabola to
-    the peak and use its vertex, giving sub-pixel matches.
+    integer location (as used for the low-resolution seed). 1 = parabola. 3 =
+    affine adaptive window, as in stereo. 20 = Gaussian. 21 = parabola, then
+    Lucas-Kanade. 22 = as 21, with an affine template. See
+    :numref:`sparse_disp_subpixel`.
+
+--left-right-tol <float (default: -1)>
+    If positive, match each found location in the second image back to the first,
+    and keep the match only if the two offsets agree within this many pixels. See
+    :numref:`sparse_disp_subpixel`.
 
 --metric <string (default: cramer_rao)>
-    The per-match quality metric, written with ``--subpixel-mode 1``
+    The per-match quality metric, written with ``--subpixel-mode`` 1 or more
     (see :numref:`sparse_disp_uncertainty` and
     :numref:`sparse_disp_quality_metrics`). ``parabola_curvature`` =
     ``sigma = 1/sqrt(k)``, from the parabola curvature ``k`` (small = good).
