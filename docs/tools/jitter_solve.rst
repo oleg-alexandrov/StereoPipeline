@@ -287,7 +287,9 @@ If the position samples are far from one curve, use a much looser
 The deviations before and after the solve are printed, and are saved per
 position sample and per camera (:numref:`jitter_orbit_dev`).
 
-This constraint is only for CSM linescan cameras, and cannot be used with a rig.
+This constraint is only for CSM linescan cameras. With a rig (:numref:`jitter_rig`),
+only the images acquired with the reference sensor can be in an orbital group,
+as the cameras of the other sensors follow them through the rig.
 
 Resampling the poses
 ~~~~~~~~~~~~~~~~~~~~
@@ -1994,9 +1996,13 @@ Assumptions
    period.
    
  - The acquisition times of all sensors on a rig during a contiguous observation
-   stretch must be within the time range of the reference sensor, to avoid 
-   extrapolation in time.
- 
+   stretch must be within the time range of the reference sensor, to avoid
+   extrapolation in time. That range can be covered by several consecutive
+   reference-sensor linescan cameras in the same group. For each time, the
+   reference camera whose pose time range contains it, with the closest middle
+   time, is used. This is the case when a sensor looks back along the orbit,
+   so that one of its images spans the times of two reference images.
+
  - The acquisition times are known very accurately.  
  
 It is not assumed that acquisition times are synchronized between sensors,
