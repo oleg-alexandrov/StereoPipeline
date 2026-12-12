@@ -140,6 +140,13 @@ void resampleModel(int num_lines_per_position, int num_lines_per_orientation,
 void cropLinescan(int start_line, int num_lines, int margin_lines,
                   UsgsAstroLsSensorModel * ls_model);
 
+// Replace the intrinsics of a linescan camera with those of a reference camera of
+// the same sensor, and rotate all its orientations by the one camera-frame rotation
+// that best keeps the ray of each pixel. Positions and times are kept. Return the
+// largest change in a ray, in pixels.
+double transplantLinescanIntrinsics(UsgsAstroLsSensorModel const& ref,
+                                    UsgsAstroLsSensorModel & ls);
+
 // Get the time at a given line. 
 double get_time_at_line(double line, UsgsAstroLsSensorModel const* ls_model);
 
