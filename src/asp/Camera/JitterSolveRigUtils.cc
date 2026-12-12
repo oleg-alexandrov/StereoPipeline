@@ -35,6 +35,7 @@
 #include <usgscsm/UsgsAstroFrameSensorModel.h>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace asp {
@@ -336,13 +337,20 @@ void checkRefCoverage(rig::RigSet const& rig,
     double t1 = ls_model->getImageTime(last_pt);
 
     double beg_gap = 0.0, end_gap = 0.0; // will change
-    if (uncoveredTimeSpan(rig, rig_cam_info, icam, t0, t1, num_samples,
-                          beg_gap, end_gap))
-      vw::vw_throw(vw::ArgumentErr()
-                   << "The image " << info.image_file << " has lines acquired at times "
-                   << "from " << beg_gap << " to " << end_gap << " that no camera of "
-                   << "the reference sensor covers. Remove this image, or add the "
-                   << "reference sensor images acquired at those times.\n");
+    if (!uncoveredTimeSpan(rig, rig_cam_info, icam, t0, t1, num_samples,
+                           beg_gap, end_gap))
+      continue;
+
+    // Report the uncovered times as image lines. The line time is close to linear.
+    double scale = (ls_model->m_nLines - 1.0) / (t1 - t0);
+    int beg_line = (int)round((beg_gap - t0) * scale);
+    int end_line = (int)round((end_gap - t0) * scale);
+    vw::vw_throw(vw::ArgumentErr()
+                 << "No camera of the reference sensor covers the acquisition times "
+                 << "of lines " << beg_line << " to " << end_line << " (out of "
+                 << ls_model->m_nLines << ") of image " << info.image_file
+                 << ". Remove this image, or add the reference sensor images acquired "
+                 << "at those times.\n");
   }
 }
 
